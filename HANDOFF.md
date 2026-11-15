@@ -3,7 +3,7 @@
 **Project:** `~/Projects/quarter-signal`
 **Purpose:** Bitcoin 15-minute prediction-market research desk with live Coinbase context and paper trading.
 **Status:** Working locally; paper-only; no demonstrated edge yet.
-**Verified:** 2026-11-14 — `npm test` 21/21 passing, `npm run build` succeeds, and a clean smoke test with a throwaway SQLite database returned live Coinbase/Kalshi/Polymarket data. All app processes were stopped afterward.
+**Verified:** 2026-11-14 — `npm test` 24/24 passing, `npm run build` succeeds, and a clean smoke test with a throwaway SQLite database returned live Coinbase/Kalshi/Polymarket data. The kill-switch API was exercised end to end (engage → paper order blocked → release). All app processes were stopped afterward.
 
 ---
 
@@ -40,7 +40,7 @@ It does **not** claim a speed advantage, predictive edge, or risk-free cross-ven
 | `server/feeds.js` | Coinbase WebSocket/L2/candles, market rotation, Polymarket polling, optional BRTI stream, prediction snapshots |
 | `server/net.js` | Shared upstream JSON helper with 8 s timeout, RTT, and HTTP `Age` |
 | `server/domain.js` | Model, fee/fill simulation, forecast scoring |
-| `server/store.js` | SQLite persistence for trades, predictions, observations; settlement and portfolio accounting |
+| `server/store.js` | SQLite persistence for trades, predictions, observations, risk settings; settlement, portfolio, and risk accounting |
 | `server/venues/canonical.js` | Venue-neutral book, fee, and tradability primitives |
 | `server/venues/kalshi.js` | Kalshi REST adapter (market discovery, book, fee schedule, settlement) |
 | `server/venues/cde.js` | Disabled CDE stub |
@@ -48,7 +48,7 @@ It does **not** claim a speed advantage, predictive edge, or risk-free cross-ven
 | `src/main.jsx` | React dashboard: overview, research notebook, paper journal, connections |
 | `src/styles.css` | Responsive desk UI |
 | `tests/venues.test.js` | Venue/book/fee/simulation tests |
-| `tests/research.test.js` | Calibration, fee rounding, candle finalization, forecast persistence, settlement tests |
+| `tests/research.test.js` | Calibration, fees, candles, forecast persistence, settlement, void, and risk-control tests |
 | `AGENTS.md` | Project rules for venues, settlement, safety, and review workflow |
 | `opencode.json` | Agent config, including `predictions-auditor` and `risk-reviewer` |
 
@@ -82,7 +82,7 @@ No Coinbase credentials are needed. Do not put secrets in the browser bundle.
 - Live Polymarket Gamma/CLOB endpoints respond; adapter is version-gated to `v1`.
 - Live Coinbase ticker, candles, and WebSocket feed work.
 - SSE state stream, paper-order validation, SQLite persistence, exports, and portfolio accounting are wired.
-- `npm test`: 21/21 pass, including regression tests for calibration bins, exact-cent fee rounding, candle provenance, frozen-forecast replay inputs, finalized-only settlement, void refunds, and legacy/current order-book schemas.
+- `npm test`: 24/24 pass, including regression tests for calibration bins, exact-cent fee rounding, candle provenance, frozen-forecast replay inputs, finalized-only settlement, void refunds, legacy/current order-book schemas, kill-switch persistence, daily loss limits, and the per-window contract cap.
 - `npm run build`: succeeds.
 - Smoke test: `/api/health` and `/api/state` returned live market data; server was then stopped.
 
@@ -95,13 +95,20 @@ No Coinbase credentials are needed. Do not put secrets in the browser bundle.
 - Vite's API proxy follows `PORT`, and the BRTI WebSocket can target demo/custom deployments via `KALSHI_WS_URL`.
 - Audit hardening: Kalshi `open`/`active` status normalization and legacy cent order books; void results refund cost without a payout and stop settlement polling; unknown-venue rows are never settled against another exchange; BRTI ticks validate units/shape; SSE no longer re-parses every replay blob each second; `Origin: null` returns 403; SSE connections are capped; `market.raw` is stripped from browser state.
 
+### Paper risk controls applied (2026-11-14)
+- **Persisted kill switch.** `POST /api/risk/kill` with `{ engaged, reason }`; state is stored in the SQLite `settings` table and survives restarts. The paper-order endpoint and `Store.addTrade` both reject new entries while engaged. Open positions continue to settle normally.
+- **Daily loss limit.** `MAX_DAILY_LOSS = $100` of settled paper P&L since 00:00 UTC. Profitable days do not expand capacity beyond the hard cap. `GET /api/risk` and the SSE state expose `realizedToday`, `dailyLossRemaining`, and the halt reason.
+- **Per-window contract cap.** `MAX_CONTRACTS_PER_WINDOW = 1,000`, now enforced explicitly per venue/market rather than relying only on the one-entry rule.
+- **UI.** Connections shows a Risk controls panel with kill-switch toggle and loss/cap readouts. A banner and disabled ticket appear whenever entries are halted.
+- Daily loss measures **realized** settled outcomes, not open exposure. The $100/order and $500/open caps remain separate and are still enforced.
+
 ---
 
 ## Known gaps / risks
 
 ### Must do before any live trading
 - Live Kalshi order placement is **not implemented**. `placeOrder`, `cancelAll`, and `killSwitch` throw by design.
-- No daily loss limit, per-window contract cap beyond the current $100/order and $500/open caps, or persisted kill switch.
+- Paper risk controls now exist (persisted kill switch, $100 daily settled-loss limit, 1,000-contract per-window cap), but they are not yet wired to a live order path.
 - No WebSocket `orderbook_delta`, `fill`, or `market_lifecycle_v2` handling; prediction-market books are REST-polled every 5 s.
 - A venue audit was run 2026-11-14 through a read-only general subagent because the configured `predictions-auditor` agent was unavailable in the runtime; its findings were addressed. The `risk-reviewer` audit is still required before any live work.
 - No reconciliation of real fills via private channels; no `client_order_id` live path.
@@ -126,9 +133,9 @@ No Coinbase credentials are needed. Do not put secrets in the browser bundle.
 
 ## Recommended next steps (in order)
 
-1. **Freeze and review.** Git is initialized and the working tree is committed (`abbbb74`) on `main`. The venue audit is complete; run the `risk-reviewer` audit before any live work.
+1. **Freeze and review.** Git is initialized on `main`; recent work is committed. The venue audit is complete; run the `risk-reviewer` audit before any live work.
 2. **Run the desk continuously.** Let prospective forecasts and paper settlements accumulate for several days across volatility regimes. Do not tune on the first few outcomes.
-3. **Add risk controls.** Persist a kill switch; add per-window contract cap, daily loss cap, and a server-side lock that survives restart; test failure paths.
+3. **Harden risk controls.** The paper kill switch, daily loss cap, and per-window cap are implemented. Remaining: auto-halt on disconnect/sequence gaps, and wire the same checks into any future live order path.
 4. **Add tests.** API validation, paper-order rejection cases, SSE reconnect behavior, feed lifecycle rotation, and store migrations still need coverage.
 5. **Only then consider execution.** Implement Kalshi WebSocket snapshots/deltas and lifecycle rotation first; then signed order placement, fill reconciliation, and cancel-all. Keep paper mode as the default.
 6. **Evaluate edge net of fees.** Require calibration and cost-adjusted performance across many independent windows, with uncertainty bounds, before increasing size or enabling live orders.
@@ -137,4 +144,4 @@ No Coinbase credentials are needed. Do not put secrets in the browser bundle.
 
 ## Paste-ready note for the other session
 
-> Quarter Signal is in `~/Projects/quarter-signal`. It is a working paper-only research desk: Coinbase WebSocket/L2/candles, Kalshi KXBTC15M as primary (target, book, fees, official settlement), Polymarket as comparison, CDE as a disabled stub. `npm test` 21/21, `npm run build` passes, live `/api/state` smoke-tested. Recent fixes: calibration bins, exact-cent fee rounding, candle fetch provenance and cache-busting, replay inputs on frozen forecasts, venue-aware settlement with a visible error banner, void refunds, legacy status/order-book handling, and lower-frequency SSE metric work. Read `AGENTS.md` and `HANDOFF.md` first. Current constraints: no live order path, no daily loss cap/kill switch, no Kalshi orderbook WebSocket, uncalibrated model, no historical performance. Next: run `risk-reviewer`, keep the desk running to accrue prospective forecasts, then add the remaining risk controls.
+> Quarter Signal is in `~/Projects/quarter-signal`. It is a working paper-only research desk: Coinbase WebSocket/L2/candles, Kalshi KXBTC15M as primary (target, book, fees, official settlement), Polymarket as comparison, CDE as a disabled stub. `npm test` 24/24, `npm run build` passes, live `/api/state` smoke-tested. Recent work: calibration and fee fixes, candle provenance/cache-busting, replayable forecasts, venue-aware settlement with visible errors, void refunds, legacy schema handling, and persisted paper risk controls (kill switch, $100 daily settled-loss limit, 1,000-contract per-window cap) with a UI panel. Read `AGENTS.md` and `HANDOFF.md` first. Current constraints: no live order path, no Kalshi orderbook/lifecycle WebSocket, uncalibrated model, no historical performance. Next: run `risk-reviewer`, keep the desk running to accrue prospective forecasts, then harden and test the remaining failure paths.

@@ -4,6 +4,8 @@ export const MODEL_VERSION = 'diffusion-proxy-v1';
 export const STARTING_CASH = 10_000;
 export const MAX_ORDER_COST = 100;
 export const MAX_OPEN_COST = 500;
+export const MAX_DAILY_LOSS = 100;
+export const MAX_CONTRACTS_PER_WINDOW = 1_000;
 
 // Venue-agnostic primitives live in venues/canonical.js; re-exported here so
 // existing callers keep a single import site.

@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Store } from '../server/store.js';
 import { forecast, simulateFill, summarizePredictions } from '../server/domain.js';
 import { feeFor } from '../shared/fees.js';
@@ -191,5 +194,65 @@ test('voided markets refund paper cost and stop polling', () => {
     assert.equal(store.metrics().voided, 1);
     assert.equal(store.metrics().pending, 0);
     assert.equal(store.pending(now + 400_000).length, 0);
+  } finally { store.close(); }
+});
+
+test('kill switch persists across restarts and blocks new entries', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'quarter-signal-'));
+  const path = join(dir, 'risk.sqlite');
+  try {
+    const now = 1_800_000_000_000;
+    const market = marketFixture(now);
+    const fill = simulateFill({ levels: [[0.5, 100]], quantity: 10, limitPrice: 0.5, fee: market.fee });
+    const first = new Store(path);
+    assert.equal(first.risk(now).halted, false);
+    first.setKillSwitch(true, 'test halt', now);
+    assert.equal(first.risk(now).halted, true);
+    assert.throws(() => first.addTrade({ requestId: 'halted-order', market, side: 'yes', fill, model: {}, now }), /halted/i);
+    first.close();
+
+    const reopened = new Store(path);
+    assert.equal(reopened.risk(now).killSwitch.engaged, true);
+    assert.equal(reopened.risk(now).reason, 'test halt');
+    reopened.setKillSwitch(false, null, now);
+    assert.equal(reopened.risk(now).halted, false);
+    reopened.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('daily loss limit halts entries after settled losses', () => {
+  const store = new Store(':memory:', { dailyLossLimit: 10 });
+  try {
+    const now = Date.UTC(2026, 10, 14, 12, 0, 0);
+    const order = (id) => {
+      const market = marketFixture(now, id);
+      const fill = simulateFill({ levels: [[0.5, 100]], quantity: 10, limitPrice: 0.5, fee: market.fee });
+      store.addTrade({ requestId: `request-${id}`, market, side: 'yes', fill, model: {}, now });
+      return market;
+    };
+    order('LOSS-A');
+    order('LOSS-B');
+    store.settle('kalshi', 'LOSS-A', 'no', 'finalized', now);
+    store.settle('kalshi', 'LOSS-B', 'no', 'finalized', now);
+
+    const risk = store.risk(now);
+    assert.ok(risk.realizedToday < -10, `expected losses above the limit, got ${risk.realizedToday}`);
+    assert.equal(risk.dailyLossRemaining, 0);
+    assert.match(risk.reason, /Daily loss/);
+
+    const market = marketFixture(now, 'LOSS-C');
+    const fill = simulateFill({ levels: [[0.5, 100]], quantity: 10, limitPrice: 0.5, fee: market.fee });
+    assert.throws(() => store.addTrade({ requestId: 'request-LOSS-C', market, side: 'yes', fill, model: {}, now }), /Daily loss limit/);
+  } finally { store.close(); }
+});
+
+test('explicit per-window contract cap rejects oversized orders', () => {
+  const store = new Store(':memory:', { maxContractsPerWindow: 5 });
+  try {
+    const now = 1_800_000_000_000;
+    const market = marketFixture(now, 'CAP');
+    const fill = simulateFill({ levels: [[0.5, 100]], quantity: 6, limitPrice: 0.5, fee: market.fee });
+    assert.equal(store.risk(now).maxContractsPerWindow, 5);
+    assert.throws(() => store.addTrade({ requestId: 'cap-order', market, side: 'yes', fill, model: {}, now }), /Maximum 5 contracts per 15-minute window/);
   } finally { store.close(); }
 });

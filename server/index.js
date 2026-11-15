@@ -30,7 +30,7 @@ app.use('/api', (req, res, next) => {
   }
   next();
 });
-const state = () => ({ ...feeds.snapshot(), portfolio: store.portfolio(), metrics: store.metrics(), settlementError: feeds.settlementError || null });
+const state = () => ({ ...feeds.snapshot(), portfolio: store.portfolio(), metrics: store.metrics(), risk: store.risk(), settlementError: feeds.settlementError || null });
 app.get('/api/state', (req, res) => res.json(state()));
 app.get('/api/health', (req, res) => res.json({ ok: true, mode: LIVE_TRADING ? 'live-unimplemented' : 'paper', liveTrading: LIVE_TRADING, primaryVenue: feeds.primary.id, uptime: process.uptime() }));
 const clients = new Set();
@@ -59,6 +59,8 @@ app.post('/api/paper/orders', async (req, res) => {
       (note != null && (typeof note !== 'string' || note.length > 500))) return res.status(400).json({ error: 'Invalid paper-order input.' });
   const existing = store.byRequest(requestId);
   if (existing) return res.json(existing);
+  const risk = store.risk();
+  if (risk.halted) return res.status(409).json({ error: risk.reason || 'Paper trading is halted.' });
   if (orderPending) return res.status(409).json({ error: 'A paper order is already being evaluated.' });
   orderPending = true;
   try {
@@ -72,6 +74,16 @@ app.post('/api/paper/orders', async (req, res) => {
     res.status(201).json(trade);
   } catch (e) { res.status(400).json({ error: e.message }); }
   finally { orderPending = false; }
+});
+
+app.get('/api/risk', (req, res) => res.json(store.risk()));
+app.post('/api/risk/kill', (req, res) => {
+  const { engaged, reason } = req.body || {};
+  if (typeof engaged !== 'boolean' || (reason != null && (typeof reason !== 'string' || reason.length > 200))) {
+    return res.status(400).json({ error: 'Invalid kill-switch input.' });
+  }
+  const killSwitch = store.setKillSwitch(engaged, reason);
+  res.json({ ...store.risk(), killSwitch });
 });
 
 app.get('/api/export/:kind', (req, res) => {
