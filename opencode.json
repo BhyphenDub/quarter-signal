@@ -1,0 +1,43 @@
+{
+  "$schema": "https://opencode.ai",
+  "default_agent": "plan",
+  "agent": {
+    "plan": {
+      "mode": "primary",
+      "model": "openai/gpt-6-astra",
+      "permission": {
+        "edit": "deny",
+        "bash": "ask"
+      }
+    },
+    "build": {
+      "mode": "primary",
+      "model": "opencode/kimi-k3.1-pro"
+    },
+    "explore": {
+      "mode": "subagent",
+      "model": "opencode/deepseek-v4.1-flash"
+    },
+    "predictions-auditor": {
+      "mode": "subagent",
+      "description": "Audits Kalshi (primary) and Coinbase Derivatives: Predictions (secondary) venue integrations, auth, order books, and WebSocket handling.",
+      "model": "opencode/glm-5.3",
+      "tools": {
+        "write": false,
+        "edit": false
+      },
+      "prompt": "Audit the prediction-market venue integrations. Primary venue is the Kalshi Trade API (KXBTC15M): verify REST paths under /trade-api/v2 (public /series, /markets, /markets/{ticker}/orderbook; private /portfolio/events/orders), Ed25519/RSA-PSS signature over timestamp+method+path with no query or body, and WebSocket handling of ticker, orderbook_delta (snapshot then deltas), trade, fill, and market_lifecycle_v2. Secondary venue is Coinbase Derivatives: Predictions (CDE): verify catalog /api/v1, execution/account /api, HMAC-SHA256 over timestamp+method+path+body using the Base64-decoded secret, and WebSocket channels ticker, trade, orderbook, instrument_lifecycle, event_lifecycle. Confirm the code never calls Coinbase Advanced Trade Spot/Futures endpoints (/api/v3/brokerage/*) for prediction contracts, and that order-book normalization handles Kalshi's yes/no-bids-only shape (implied ask = 1 - best no bid) versus CDE's yes_price/no_price arrays."
+    },
+    "risk-reviewer": {
+      "mode": "subagent",
+      "description": "Audits position caps, expiry cutoffs, fee netting, and BRTI settlement math across prediction venues.",
+      "model": "openai/gpt-6-astra",
+      "tools": {
+        "write": false,
+        "edit": false,
+        "bash": false
+      },
+      "prompt": "Review the 15-minute BTC prediction trading logic for live-trading safety across venues (Kalshi primary, Coinbase Derivatives: Predictions secondary). Verify: paper/sandbox default (LIVE_TRADING=false); hard caps on contracts per 15-minute window, max total exposure, and daily loss limits; cancellation of all open/unfilled resting orders at least 15-30 seconds before contract expiry; settlement against the 60-second simple average of CF Benchmarks' Bitcoin Real-Time Index (BRTI) immediately prior to expiration, with ties resolving to Yes; fee modeling that uses each venue's actual schedule (Kalshi quadratic taker round_up(0.07*C*P*(1-P)), no maker fee on KXBTC15M; CDE fees as published/negotiated) and shows edge net of fees; unique client order IDs on every order; reconciliation of fills via WebSocket events before follow-up orders; and a kill switch / cancel-all path (CDE native /api/trading/kill-switch; Kalshi cancel-all plus internal trading locks)."
+    }
+  }
+}
