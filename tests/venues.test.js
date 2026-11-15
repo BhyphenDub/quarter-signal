@@ -48,11 +48,12 @@ test('simulateFill nets the canonical fee model into the total', () => {
   assert.equal(fill.total, 51.75 + 0.25); // notional 50 + fee 1.75 + 50 bps slippage 0.25
 });
 
-test('assertTradable enforces status, freshness, and a known fee schedule', () => {
-  const base = { status: 'active', openTime: 0, closeTime: Date.now() + 60_000, bookAt: Date.now(), fee: { model: 'quadratic', rate: 0.07 } };
+test('assertTradable enforces status, freshness, cutoff, and a known fee schedule', () => {
+  const base = { status: 'active', openTime: 0, closeTime: Date.now() + 300_000, bookAt: Date.now(), fee: { model: 'quadratic', rate: 0.07 } };
   assert.doesNotThrow(() => assertTradable(base));
   assert.throws(() => assertTradable({ ...base, status: 'closed' }), /No active market/);
   assert.throws(() => assertTradable({ ...base, bookAt: Date.now() - 60_000 }), /stale/);
+  assert.throws(() => assertTradable({ ...base, closeTime: Date.now() + 45_000 }), /paper-entry window/);
   assert.throws(() => assertTradable({ ...base, fee: { model: 'unknown', rate: null } }), /Market fee schedule unavailable/);
 });
 

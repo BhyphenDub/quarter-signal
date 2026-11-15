@@ -82,6 +82,9 @@ export class Feeds {
     this.polymarket = null;
     this.reference = null;
     this.settlementError = null;
+    this.settlementErrorAt = null;
+    this.primaryOkAt = null;
+    this.primaryError = null;
     this.statuses = {
       coinbase: { state: 'connecting', transport: 'WebSocket · ticker + 50ms L2 batches' },
       [this.primary.id]: { state: 'connecting', transport: 'REST · 5s polling (may be cached)' },
@@ -165,8 +168,29 @@ export class Feeds {
     }
     m = await this.primary.refresh(m);
     this.market = m;
+    this.primaryOkAt = Date.now();
+    this.primaryError = null;
     this.statuses[this.primary.id] = { ...this.statuses[this.primary.id], state: 'connected', lastAt: m.bookAt, rtt: m.rtt, error: null };
     return m;
+  }
+
+  /**
+   * Reasons the desk should not open new paper entries. These are temporary
+   * health conditions, distinct from the persisted manual kill switch: they
+   * clear automatically when the feeds recover.
+   */
+  blockers(now = Date.now()) {
+    const out = [];
+    if (!this.market) return out;
+    if (this.primaryError) out.push(`Primary venue feed error: ${this.primaryError}`);
+    if (!this.primaryOkAt || now - this.primaryOkAt > 30_000) out.push('Primary venue feed has been stale for over 30 seconds.');
+    const benchmarkFresh = this.reference && now - this.reference.at < 10_000;
+    const priceAt = benchmarkFresh ? this.reference.at : this.priceAt;
+    if (!priceAt || now - priceAt > 30_000) out.push('Reference price is stale.');
+    if (this.settlementErrorAt && now - this.settlementErrorAt > 600_000) {
+      out.push(`Settlement checks have failed for over 10 minutes: ${this.settlementError}`);
+    }
+    return out;
   }
 
   async refreshPoly() {
@@ -266,7 +290,10 @@ export class Feeds {
     this.startBenchmark();
     repeating(async () => {
       try { await this.refreshMarket(); }
-      catch (e) { this.status(this.primary.id, 'error', e.message); }
+      catch (e) {
+        this.primaryError = e.message;
+        this.status(this.primary.id, 'error', e.message);
+      }
     }, 5000, this.timers);
     repeating(async () => {
       try { await this.refreshPoly(); }
@@ -284,6 +311,8 @@ export class Feeds {
       }
       // Clear on a clean pass so a recovered feed is visible in the UI.
       this.settlementError = lastError;
+      if (lastError) this.settlementErrorAt = this.settlementErrorAt || Date.now();
+      else this.settlementErrorAt = null;
     }, 20_000, this.timers);
     repeating(async () => {
       const model = this.model();

@@ -12,6 +12,11 @@ export const VENUE = { KALSHI: 'kalshi', CDE: 'cde' };
 
 export const QUOTE_MAX_AGE = 12_000;
 
+// Paper entries stop when the forecast freeze begins. After this point the
+// model no longer updates, so a fill would not be tied to a frozen forecast
+// and would mostly harvest stale-book arbitrage during the settlement minute.
+export const ENTRY_CUTOFF_MS = 60_000;
+
 export const round = (n, digits = 6) => Number(n.toFixed(digits));
 
 export const number = (v) => (v === null || v === undefined || v === '' ? null : Number.isFinite(Number(v)) ? Number(v) : null);
@@ -59,8 +64,8 @@ export function bookFromCde(data) {
 /** Guard rails shared by paper and live order paths. */
 export function assertTradable(market, now = Date.now()) {
   if (!market || market.status !== 'active') throw new Error('No active market.');
-  if (!Number.isFinite(market.openTime) || !Number.isFinite(market.closeTime) || now < market.openTime || market.closeTime - now < 15_000) {
-    throw new Error('Market is outside the paper-entry window (closes 15 seconds early).');
+  if (!Number.isFinite(market.openTime) || !Number.isFinite(market.closeTime) || now < market.openTime || market.closeTime - now < ENTRY_CUTOFF_MS) {
+    throw new Error('Market is outside the paper-entry window (entries stop 60 seconds before close, when forecasts freeze).');
   }
   if (!market.bookAt || now - market.bookAt > QUOTE_MAX_AGE || market.bookAt > now + 1000) throw new Error('Order book is stale. Wait for a fresh quote.');
   if (feeRateOf(market.fee) === null) throw new Error('Market fee schedule unavailable.');

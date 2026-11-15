@@ -2,7 +2,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { STARTING_CASH, MAX_ORDER_COST, MAX_OPEN_COST, MAX_DAILY_LOSS, MAX_CONTRACTS_PER_WINDOW, round, summarizePredictions } from './domain.js';
+import { STARTING_CASH, MAX_ORDER_COST, MAX_OPEN_COST, MAX_DAILY_LOSS, MAX_CONTRACTS_PER_WINDOW, assertTradable, round, summarizePredictions } from './domain.js';
+
+// A paper row that never finalizes would otherwise hold cash and open exposure
+// forever. Surface it long before an operator has to intervene.
+const STUCK_TRADE_MS = 6 * 3600_000;
 
 // Add a column to an existing table when upgrading an older database.
 function ensureColumn(db, table, column, definition) {
@@ -71,25 +75,36 @@ export class Store {
     this.setSetting('kill_switch', state, now);
     return state;
   }
-  risk(now = Date.now()) {
+  stuck(now = Date.now(), ageMs = STUCK_TRADE_MS) {
+    return this.db.prepare("SELECT venue, market_id AS marketId, close_time AS closeTime FROM trades WHERE status = 'open' AND close_time < ?").all(now - ageMs);
+  }
+  risk(now = Date.now(), blockers = []) {
     const dayStart = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
     const rows = this.db.prepare("SELECT pnl, settled_at, close_time FROM trades WHERE status = 'settled'").all();
     // Older settled rows predate settled_at; their close time is the best proxy.
     const realizedToday = round(rows.filter(r => (r.settled_at ?? r.close_time) >= dayStart).reduce((s, r) => s + r.pnl, 0));
     // Profitable days do not expand risk capacity beyond the configured loss cap.
     const dailyLossRemaining = round(Math.max(0, this.dailyLossLimit + Math.min(0, realizedToday)));
+    const openAtRisk = round(this.db.prepare("SELECT COALESCE(SUM(cost), 0) AS total FROM trades WHERE status = 'open'").get().total);
+    const stuckTrades = this.stuck(now).length;
+    const feedBlockers = Array.isArray(blockers) ? blockers.filter(Boolean) : [];
     const killSwitch = this.killSwitch();
-    const reason = killSwitch.engaged ? (killSwitch.reason || 'Kill switch engaged.') : dailyLossRemaining <= 0 ? 'Daily loss limit reached.' : null;
+    const reason = killSwitch.engaged ? (killSwitch.reason || 'Kill switch engaged.')
+      : dailyLossRemaining <= 0 ? 'Daily realized loss limit reached.'
+      : feedBlockers.length ? `Feed health halt: ${feedBlockers[0]}`
+      : null;
     return {
       halted: Boolean(reason), reason, killSwitch, dayStart, realizedToday,
       dailyLossLimit: this.dailyLossLimit, dailyLossRemaining,
+      openAtRisk, stuckTrades, feedBlockers, feedHalted: feedBlockers.length > 0,
       maxContractsPerWindow: this.maxContractsPerWindow,
     };
   }
-  assertRiskOpen(now = Date.now()) {
-    const risk = this.risk(now);
+  assertRiskOpen(now = Date.now(), blockers = []) {
+    const risk = this.risk(now, blockers);
     if (risk.killSwitch.engaged) throw new Error(`Paper trading is halted: ${risk.killSwitch.reason || 'kill switch engaged'}.`);
-    if (risk.dailyLossRemaining <= 0) throw new Error('Daily loss limit reached. No new paper entries today.');
+    if (risk.dailyLossRemaining <= 0) throw new Error('Daily realized loss limit reached. No new paper entries today.');
+    if (risk.feedBlockers.length) throw new Error(`Paper trading is halted: ${risk.feedBlockers[0]}`);
     return risk;
   }
   portfolio() {
@@ -102,18 +117,22 @@ export class Store {
     this._portfolio = { startingCash: STARTING_CASH, cash, committed: round(open.reduce((s, t) => s + t.cost, 0)), realizedPnl: round(closed.reduce((s, t) => s + t.pnl, 0)), settled: closed.length, open: open.length, void: refunded.length, winRate: closed.length ? closed.filter(t => t.pnl > 0).length / closed.length : null, fees: round(rows.reduce((s, t) => s + t.fill.fee, 0)), trades: rows };
     return this._portfolio;
   }
-  addTrade({ requestId, market, side, fill, model, note = '', now = Date.now() }) {
+  addTrade({ requestId, market, side, fill, model, note = '', now = Date.now(), blockers = [] }) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const existing = this.byRequest(requestId);
       if (existing) { this.db.exec('COMMIT'); return existing; }
-      this.assertRiskOpen(now);
+      // Single entry gate: expiry, status, quote freshness, and fee
+      // availability are enforced here, not only in the HTTP route, so any
+      // future executor cannot bypass them.
+      assertTradable(market, now);
+      this.assertRiskOpen(now, blockers);
       const portfolio = this.portfolio();
       if (fill.total > MAX_ORDER_COST) throw new Error(`Maximum paper cost is $${MAX_ORDER_COST} per order.`);
       if (fill.total > portfolio.cash) throw new Error('Insufficient paper cash.');
       if (fill.total + portfolio.committed > MAX_OPEN_COST) throw new Error(`Maximum open paper exposure is $${MAX_OPEN_COST}.`);
       const venue = market.venue || 'kalshi';
-      const priorContracts = this.db.prepare('SELECT COALESCE(SUM(quantity), 0) AS total FROM trades WHERE venue = ? AND market_id = ?').get(venue, market.id).total;
+      const priorContracts = this.db.prepare("SELECT COALESCE(SUM(quantity), 0) AS total FROM trades WHERE venue = ? AND market_id = ? AND status = 'open'").get(venue, market.id).total;
       if (priorContracts + fill.quantity > this.maxContractsPerWindow) throw new Error(`Maximum ${this.maxContractsPerWindow} contracts per 15-minute window.`);
       if (portfolio.trades.some(t => t.marketId === market.id && t.venue === venue)) throw new Error('One paper entry per market prevents reusing displayed liquidity.');
       const id = randomUUID();

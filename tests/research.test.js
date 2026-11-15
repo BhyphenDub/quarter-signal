@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../server/store.js';
+import { Feeds } from '../server/feeds.js';
 import { forecast, simulateFill, summarizePredictions } from '../server/domain.js';
 import { feeFor } from '../shared/fees.js';
 
@@ -238,11 +240,11 @@ test('daily loss limit halts entries after settled losses', () => {
     const risk = store.risk(now);
     assert.ok(risk.realizedToday < -10, `expected losses above the limit, got ${risk.realizedToday}`);
     assert.equal(risk.dailyLossRemaining, 0);
-    assert.match(risk.reason, /Daily loss/);
+    assert.match(risk.reason, /Daily realized loss/);
 
     const market = marketFixture(now, 'LOSS-C');
     const fill = simulateFill({ levels: [[0.5, 100]], quantity: 10, limitPrice: 0.5, fee: market.fee });
-    assert.throws(() => store.addTrade({ requestId: 'request-LOSS-C', market, side: 'yes', fill, model: {}, now }), /Daily loss limit/);
+    assert.throws(() => store.addTrade({ requestId: 'request-LOSS-C', market, side: 'yes', fill, model: {}, now }), /Daily realized loss limit/);
   } finally { store.close(); }
 });
 
@@ -255,4 +257,108 @@ test('explicit per-window contract cap rejects oversized orders', () => {
     assert.equal(store.risk(now).maxContractsPerWindow, 5);
     assert.throws(() => store.addTrade({ requestId: 'cap-order', market, side: 'yes', fill, model: {}, now }), /Maximum 5 contracts per 15-minute window/);
   } finally { store.close(); }
+});
+
+test('the store entry gate rejects expired and stale markets without the HTTP route', () => {
+  const store = new Store(':memory:');
+  try {
+    const now = 1_800_000_000_000;
+    const fill = simulateFill({ levels: [[0.5, 100]], quantity: 10, limitPrice: 0.5, fee: marketFixture(now).fee });
+    const late = marketFixture(now, 'LATE');
+    late.closeTime = now + 30_000;
+    assert.throws(() => store.addTrade({ requestId: 'late-order-0001', market: late, side: 'yes', fill, model: {}, now }), /paper-entry window/);
+
+    const stale = marketFixture(now, 'STALEBOOK');
+    stale.bookAt = now - 13_000;
+    assert.throws(() => store.addTrade({ requestId: 'stale-order-0001', market: stale, side: 'yes', fill, model: {}, now }), /stale/);
+
+    const closed = marketFixture(now, 'CLOSED');
+    closed.status = 'closed';
+    assert.throws(() => store.addTrade({ requestId: 'closed-order-001', market: closed, side: 'yes', fill, model: {}, now }), /No active market/);
+    assert.equal(store.trades().length, 0);
+  } finally { store.close(); }
+});
+
+test('feed-health blockers halt entries and clear without touching the kill switch', () => {
+  const store = new Store(':memory:');
+  try {
+    const now = 1_800_000_000_000;
+    const market = marketFixture(now, 'FEED');
+    const fill = simulateFill({ levels: [[0.5, 100]], quantity: 10, limitPrice: 0.5, fee: market.fee });
+    const blocker = 'Reference price is stale.';
+    const halted = store.risk(now, [blocker]);
+    assert.equal(halted.feedHalted, true);
+    assert.equal(halted.halted, true);
+    assert.match(halted.reason, /Feed health halt/);
+    assert.equal(halted.killSwitch.engaged, false);
+    assert.throws(() => store.addTrade({ requestId: 'feed-order-000001', market, side: 'yes', fill, model: {}, now, blockers: [blocker] }), /Reference price is stale/);
+
+    assert.equal(store.risk(now, []).halted, false);
+    store.addTrade({ requestId: 'feed-order-000002', market, side: 'yes', fill, model: {}, now });
+    assert.equal(store.portfolio().open, 1);
+    assert.equal(store.risk(now).openAtRisk, fill.total);
+  } finally { store.close(); }
+});
+
+test('Feeds.blockers reports stale feeds and settlement failures', () => {
+  const store = new Store(':memory:');
+  const feeds = new Feeds(store);
+  try {
+    const now = 1_800_000_000_000;
+    assert.deepEqual(feeds.blockers(now), [], 'no market means no entry to block');
+
+    feeds.market = marketFixture(now, 'FEED-HEALTH');
+    feeds.primaryOkAt = now;
+    feeds.priceAt = now;
+    assert.deepEqual(feeds.blockers(now), []);
+
+    feeds.primaryOkAt = now - 31_000;
+    assert.match(feeds.blockers(now).join(' '), /Primary venue feed has been stale/);
+
+    feeds.primaryOkAt = now;
+    feeds.priceAt = now - 31_000;
+    assert.match(feeds.blockers(now).join(' '), /Reference price is stale/);
+
+    feeds.priceAt = now;
+    feeds.settlementError = 'HTTP 500';
+    feeds.settlementErrorAt = now - 601_000;
+    assert.match(feeds.blockers(now).join(' '), /Settlement checks/);
+  } finally { store.close(); }
+});
+
+test('store upgrades an older database without losing rows', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'quarter-signal-'));
+  const path = join(dir, 'legacy.sqlite');
+  try {
+    const legacy = new DatabaseSync(path);
+    legacy.exec(`
+      CREATE TABLE trades (
+        id TEXT PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, market_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL, close_time INTEGER NOT NULL, side TEXT NOT NULL,
+        quantity INTEGER NOT NULL, cost REAL NOT NULL, status TEXT NOT NULL,
+        payout REAL, pnl REAL, details TEXT NOT NULL
+      );
+      CREATE TABLE predictions (
+        market_id TEXT NOT NULL, close_time INTEGER NOT NULL, created_at INTEGER NOT NULL,
+        probability REAL NOT NULL, market_probability REAL NOT NULL, outcome INTEGER,
+        details TEXT NOT NULL, PRIMARY KEY (market_id)
+      );
+      CREATE TABLE observations (at INTEGER PRIMARY KEY, details TEXT NOT NULL);
+    `);
+    legacy.prepare('INSERT INTO trades (id, request_id, market_id, created_at, close_time, side, quantity, cost, status, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('legacy-id', 'legacy-request-0001', 'LEGACY', 1_800_000_000_000, 1_800_000_900_000, 'yes', 10, 5, 'open', '{}');
+    legacy.close();
+
+    const store = new Store(path);
+    try {
+      const columns = store.db.prepare('PRAGMA table_info(trades)').all().map(c => c.name);
+      assert.ok(columns.includes('venue'));
+      assert.ok(columns.includes('settled_at'));
+      const [trade] = store.trades();
+      assert.equal(trade.requestId, 'legacy-request-0001');
+      assert.equal(trade.venue, 'kalshi');
+      assert.equal(trade.settledAt, null);
+      assert.equal(store.stuck(1_800_000_900_000 + 7 * 3600_000).length, 1);
+    } finally { store.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
