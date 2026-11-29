@@ -1,43 +1,42 @@
 {
-  "$schema": "https://opencode.ai",
+  "$schema": "https://opencode.ai/config.json",
   "default_agent": "plan",
-  "agent": {
+  "agents": {
     "plan": {
       "mode": "primary",
-      "model": "openai/gpt-6-astra",
-      "permission": {
-        "edit": "deny",
-        "bash": "ask"
-      }
+      "model": "opencode-go/hy4-flash-free",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "ask" }
+      ]
     },
     "build": {
       "mode": "primary",
-      "model": "opencode/kimi-k3.1-pro"
+      "model": "opencode-go/hy4-flash-free"
     },
     "explore": {
       "mode": "subagent",
-      "model": "opencode/deepseek-v4.1-flash"
+      "description": "Read-only exploration of code and API clients across all venues"
     },
     "predictions-auditor": {
       "mode": "subagent",
-      "description": "Audits Kalshi (primary) and Coinbase Derivatives: Predictions (secondary) venue integrations, auth, order books, and WebSocket handling.",
-      "model": "opencode/glm-5.3",
-      "tools": {
-        "write": false,
-        "edit": false
-      },
-      "prompt": "Audit the prediction-market venue integrations. Primary venue is the Kalshi Trade API (KXBTC15M): verify REST paths under /trade-api/v2 (public /series, /markets, /markets/{ticker}/orderbook; private /portfolio/events/orders), Ed25519/RSA-PSS signature over timestamp+method+path with no query or body, and WebSocket handling of ticker, orderbook_delta (snapshot then deltas), trade, fill, and market_lifecycle_v2. Secondary venue is Coinbase Derivatives: Predictions (CDE): verify catalog /api/v1, execution/account /api, HMAC-SHA256 over timestamp+method+path+body using the Base64-decoded secret, and WebSocket channels ticker, trade, orderbook, instrument_lifecycle, event_lifecycle. Confirm the code never calls Coinbase Advanced Trade Spot/Futures endpoints (/api/v3/brokerage/*) for prediction contracts, and that order-book normalization handles Kalshi's yes/no-bids-only shape (implied ask = 1 - best no bid) versus CDE's yes_price/no_price arrays."
+      "description": "Audits every venue integration: Kalshi, CDE stub and Polymarket across BTC/ETH/SOL",
+      "model": "opencode/deepseek-v4.1-flash-free#high",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" }
+      ],
+      "system": "Read-only audit of every prediction-market venue integration in this repo. Scope: Kalshi as primary across KXBTC15M, KXETH15M and KXSOL15M (server/venues/kalshi.js and the additive server/venues/kalshi-market.js); Coinbase Derivatives: Predictions (CDE) as a deliberately disabled secondary stub (server/venues/cde.js); Polymarket 15-minute Up/Down as the additive venue in server/venues/polymarket.js (BTC and ETH protocol v1, SOL protocol v2 correctly refused). Verify Kalshi REST paths under /trade-api/v2 (public /series, /markets, /markets/{ticker}/orderbook; private /portfolio/events/orders), Ed25519/RSA-PSS signature over timestamp+method+path with no query or body, and WebSocket handling of ticker, orderbook_delta (snapshot then deltas), trade, fill and market_lifecycle_v2. Verify CDE catalog /api/v1, execution/account /api, HMAC-SHA256 over timestamp+method+path+body using the Base64-decoded secret, and WS channels ticker, trade, orderbook, instrument_lifecycle and event_lifecycle. Verify Polymarket Gamma /events?slug= discovery (including resolved markets), CLOB /book?token_id= for both outcome tokens, fee schedule read per market rather than hardcoded, and the v1 protocol gate. Confirm the code never calls Coinbase Advanced Trade Spot/Futures endpoints (/api/v3/brokerage/*) for prediction contracts; that books normalize to the canonical shape (Kalshi yes/no bids only with implied ask = 1 - best no bid; Polymarket Up-token bids = YES and Down-token bids = NO); that every venue id is unique and stored on trades and predictions; and that settlement is finalized-only (Kalshi status finalized; Polymarket closed plus umaResolutionStatus resolved plus a definitive 1/0 outcome). Flag any fail-open path. Do not edit files; report findings with file:line references."
     },
     "risk-reviewer": {
       "mode": "subagent",
-      "description": "Audits position caps, expiry cutoffs, fee netting, and BRTI settlement math across prediction venues.",
-      "model": "openai/gpt-6-astra",
-      "tools": {
-        "write": false,
-        "edit": false,
-        "bash": false
-      },
-      "prompt": "Review the 15-minute BTC prediction trading logic for live-trading safety across venues (Kalshi primary, Coinbase Derivatives: Predictions secondary). Verify: paper/sandbox default (LIVE_TRADING=false); hard caps on contracts per 15-minute window, max total exposure, and daily loss limits; cancellation of all open/unfilled resting orders at least 15-30 seconds before contract expiry; settlement against the 60-second simple average of CF Benchmarks' Bitcoin Real-Time Index (BRTI) immediately prior to expiration, with ties resolving to Yes; fee modeling that uses each venue's actual schedule (Kalshi quadratic taker round_up(0.07*C*P*(1-P)), no maker fee on KXBTC15M; CDE fees as published/negotiated) and shows edge net of fees; unique client order IDs on every order; reconciliation of fills via WebSocket events before follow-up orders; and a kill switch / cancel-all path (CDE native /api/trading/kill-switch; Kalshi cancel-all plus internal trading locks)."
+      "description": "Audits risk caps, expiry cutoffs, fee netting and settlement math across all venues and assets",
+      "model": "opencode/seaglass-alpha-free#high",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" }
+      ],
+      "system": "Read-only risk and math review for the paper-only multi-market desk. Scope: BTC, ETH and SOL 15-minute contracts on Kalshi plus BTC/ETH Polymarket via the additive adapters, with the original BTC/Kalshi core unchanged. Verify LIVE_TRADING=true aborts startup and every new venue's placeOrder/cancelAll/killSwitch throws; loopback Host allowlist and same-origin JSON writes cover all /api routes including /api/multi/*; the persisted kill switch, $100 realized daily loss budget, $100 per-order and $500 open exposure caps, 1,000 contracts per venue/market window, one paper entry per market, the store-level assertTradable gate, and feed-health auto-halt without false blockers. Verify the 60-second pre-close entry cutoff matches the forecast freeze; fee netting uses each venue's actual schedule (Kalshi quadratic round_up(0.07*C*P*(1-P)); Polymarket crypto fee from that market's feeSchedule, with unknown schedules blocking trades); Polymarket targets are never invented from another venue's strike; and settlement uses official finalized results only (Kalshi CF Benchmarks BRTI 60-second average, Polymarket Chainlink resolution, ties to Yes). Confirm unique client order IDs and fill reconciliation before any live path (none exists). Check that the additive files in server/venues/ and server/multi*.js do not bypass any guardrail. Do not edit files; report blockers first with file:line references."
     }
   }
 }
