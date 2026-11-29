@@ -61,9 +61,15 @@ export class PolymarketVenue {
   }
 
   assertProtocol(m) {
-    if (m.version && m.version !== this.protocol) {
-      throw new Error(`Unsupported Polymarket protocol ${m.version}; this adapter is pinned to ${this.protocol}. No paper entries.`);
+    // Fail closed if Gamma omits the version: absence is not proof of v1.
+    if (m.version !== this.protocol) {
+      throw new Error(`Unsupported Polymarket protocol ${m.version || '(missing)'}; this adapter is pinned to ${this.protocol}. No paper entries.`);
     }
+  }
+
+  /** closeTime is a window END in ms; derive the matching window START in seconds. */
+  windowStartFromClose(closeTimeMs) {
+    return Math.floor((closeTimeMs - 1) / 900_000) * 900;
   }
 
   normalizeMarket(m, windowStartSec) {
@@ -76,6 +82,7 @@ export class PolymarketVenue {
       throw new Error('Unsupported Polymarket outcome labels or tokens.');
     }
     const fee = feeFromGamma(m);
+    this.fee = fee; // feeFor() is called on the venue, not the market object
     const market = {
       venue: this.id,
       venueLabel: this.label,
@@ -98,7 +105,7 @@ export class PolymarketVenue {
       rtt: null,
       tokens: [tokens[upIndex], tokens[downIndex]],
       outcomeLabels: [labels[upIndex], labels[downIndex]],
-      version: m.version || this.protocol,
+      version: m.version,
       twapSeconds: number(m.cryptoMarketConfig?.twapLookbackSeconds),
       url: `https://polymarket.com/event/${m.slug || this.slugFor(windowStartSec)}`,
     };
@@ -129,7 +136,7 @@ export class PolymarketVenue {
 
   async fetchMarket(id, closeTime = null) {
     const slug = this.slugs.get(id) || (closeTime
-      ? this.slugFor(Math.floor(closeTime / 900_000) * 900)
+      ? this.slugFor(this.windowStartFromClose(closeTime))
       : null);
     if (!slug) throw new Error('Unknown Polymarket market; supply its close time for a settlement lookup.');
     const event = await this.fetchEvent(Number(slug.split('-').at(-1)));
@@ -148,7 +155,7 @@ export class PolymarketVenue {
 
   async resultFrom(marketId, closeTime) {
     const slug = this.slugs.get(marketId) || (closeTime
-      ? this.slugFor(Math.floor(closeTime / 900_000) * 900) : null);
+      ? this.slugFor(this.windowStartFromClose(closeTime)) : null);
     if (!slug) return { result: null, status: 'pending' };
     const event = await this.fetchEvent(Number(slug.split('-').at(-1)));
     const m = event?.markets?.find((row) => row.conditionId === marketId);

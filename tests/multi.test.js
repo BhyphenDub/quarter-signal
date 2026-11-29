@@ -54,6 +54,27 @@ test('Polymarket normalizes outcomes, tokens and fee; rejects v2 fail-closed', (
   );
 });
 
+test('Polymarket close-time maps to the correct window, including after a restart', async () => {
+  const venue = new PolymarketVenue({
+    asset: ASSETS.BTC,
+    getJson: fakeGetJson(polyEvent({ closed: true, resolved: true, prices: ['1', '0'] })),
+  });
+  assert.equal(venue.windowStartFromClose((WINDOW + 900) * 1000), WINDOW);
+  // Fresh process: no in-memory slug map, only the stored closeTime.
+  assert.deepEqual(await venue.fetchSettlement('0xabc', (WINDOW + 900) * 1000), { result: 'yes', status: 'finalized' });
+});
+
+test('Polymarket refuses a missing protocol version and feeFor uses the cached schedule', () => {
+  const venue = new PolymarketVenue({ asset: ASSETS.BTC, getJson: fakeGetJson(polyEvent()) });
+  const raw = polyEvent()[0].markets[0];
+  const noVersion = { ...raw };
+  delete noVersion.version;
+  assert.throws(() => venue.normalizeMarket(noVersion, WINDOW), /Unsupported Polymarket protocol/);
+  venue.normalizeMarket(raw, WINDOW);
+  // 0.05 * 100 contracts * 0.5 * 0.5 = $1.25, rounded up once per order.
+  assert.equal(venue.feeFor([{ price: 0.5, quantity: 100 }]), 1.25);
+});
+
 test('Polymarket book conversion derives YES asks from NO bids', () => {
   const venue = new PolymarketVenue({ asset: ASSETS.BTC, getJson: fakeGetJson(polyEvent()) });
   const book = venue.bookFromPayload(

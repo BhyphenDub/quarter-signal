@@ -7,7 +7,7 @@ import { KalshiMarketVenue } from './venues/kalshi-market.js';
 import { PolymarketVenue } from './venues/polymarket.js';
 import { ASSETS, getAsset, windowStart } from './venues/assets.js';
 import { forecast, simulateFill } from './domain.js';
-import { assertTradable } from './venues/canonical.js';
+import { assertTradable, QUOTE_MAX_AGE } from './venues/canonical.js';
 
 const COINBASE = 'https://api.exchange.coinbase.com';
 const POLL_MS = 5_000;
@@ -68,7 +68,8 @@ export class MultiMarketDesk {
     for (const [id, market] of this.markets) {
       const status = this.statuses[id];
       if (status?.state === 'error') out.push(`${id} feed error: ${status.error}`);
-      if (market.bookAt && now - market.bookAt > 30_000) out.push(`${id} order book is stale.`);
+      // Match the entry gate's freshness requirement exactly (12s), not a looser banner.
+      if (market.bookAt && now - market.bookAt > QUOTE_MAX_AGE) out.push(`${id} order book is stale.`);
     }
     for (const asset of this.assets) {
       const ref = this.prices.get(asset.symbol);
@@ -123,6 +124,8 @@ export class MultiMarketDesk {
       this.status(id, 'connected', null);
       return fresh;
     } catch (e) {
+      // Never keep trading against a book from before the venue error.
+      this.markets.delete(id);
       this.status(id, 'error', e.message);
       return null;
     }

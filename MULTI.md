@@ -69,3 +69,13 @@ the venue/settlement paths were therefore checked with direct live API probes
 and offline tests instead. No live-trade audit was needed because no live path
 exists. Re-run both agents in an environment where they are available before
 considering execution.
+
+Both agents have since run with the $0 model config. Confirmed additive defects were fixed:
+close-time-to-window off-by-one in settlement lookups, a fail-open protocol check when Gamma omits
+`version`, an unassigned `this.fee` that made `feeFor()` throw, paper entries with a null forecast,
+stale markets retained after a venue error, and a 30s banner threshold looser than the 12s entry gate.
+The claim that the Polymarket fee model was wrong was rejected: the official formula is
+`C × feeRate × p × (1-p)`, which the shared quadratic model already implements. `npm test` is 45/45.
+
+Remaining audit items are live-execution only (no cancel-all/kill wiring, no per-contract pre-expiry
+cancel band, no sequence-gap detection) and are documented as unimplemented in `HANDOFF.md`.

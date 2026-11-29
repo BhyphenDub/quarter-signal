@@ -44,9 +44,20 @@ export function mountMultiRoutes(app, desk, store) {
       await delay(300);
       const market = await desk.refreshMarket(venueId, marketId);
       assertTradable(market, Date.now());
+      // A paper entry without a frozen forecast is not a test of anything.
+      // Polymarket has no published strike, so this deliberately blocks it.
+      const model = desk.modelFor(venueId);
+      if (!Number.isFinite(model.probability)) {
+        throw new Error(`No usable forecast for ${venueId}: ${model.reason || 'model unavailable'}. Paper entries require a frozen probability.`);
+      }
+      // Recompute feed health after the delay; a blocker that arose while
+      // waiting must still stop the order.
+      const freshBlockers = desk.blockers();
+      const freshRisk = store.risk(Date.now(), freshBlockers);
+      if (freshRisk.halted) throw new Error(freshRisk.reason || 'Paper trading is halted.');
       const fill = simulateFill({ levels: market.book[side], quantity, limitPrice, fee: market.fee });
       const trade = store.addTrade({
-        requestId, market, side, fill, model: desk.modelFor(venueId), note, blockers,
+        requestId, market, side, fill, model, note, blockers: freshBlockers,
       });
       res.status(201).json(trade);
     } catch (e) { res.status(400).json({ error: e.message }); }
