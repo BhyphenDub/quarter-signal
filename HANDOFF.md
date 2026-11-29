@@ -114,6 +114,11 @@ No Coinbase credentials are needed. Do not put secrets in the browser bundle.
 
 ---
 
+### Fixes (2026-11-28)
+- Vite dev proxy keeps the browser's Host header so same-origin writes are not rejected.
+- The daily loss limit now counts open positions and the new order, not only realized losses. With the $100 limit, this also caps open exposure at $100 or less.
+- Entries are rejected until the contract has an official target price.
+
 ## Known gaps / risks
 
 ### Must do before any live trading

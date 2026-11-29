@@ -132,7 +132,7 @@ function PaperTicket({ data, connected, onTrade }) {
   const total = fee == null ? null : notional + fee + slip;
   const halted = data.risk?.halted;
   const tooLate = !k || k.closeTime - data.now < 60_000;
-  const stale = !k || !k.bookAt || data.now - k.bookAt > 12_000 || tooLate || k.status !== 'active';
+  const stale = !k || !k.bookAt || data.now - k.bookAt > 12_000 || tooLate || k.status !== 'active' || !(k.target > 0);
   const entered = data.portfolio.trades.some(t => t.marketId === k?.id);
   useEffect(() => { setLimit(''); setMessage(null); request.current = null; }, [k?.id, side]);
   async function submit(e) {
@@ -162,11 +162,11 @@ function PaperTicket({ data, connected, onTrade }) {
       <label className="input-label" htmlFor="limit">Maximum price <span>Blank = current best ask</span></label><div className="input-wrap"><input id="limit" type="number" min=".1" max="99.9" step=".1" value={limit} onChange={e => setLimit(e.target.value)} placeholder={ask == null ? 'Waiting for quote' : (ask * 100).toFixed(1)} /><span>¢ / contract</span></div>
       <div className="order-breakdown"><div><span>Estimated position cost</span><b>{money(notional)}</b></div><div><span>Estimated taker fee</span><b>{money(fee)}</b></div><div><span>Adverse-execution reserve</span><b>{money(slip)}</b></div><div className="total"><span>Estimated total</span><b>{money(total)}</b></div><div><span>Payout if correct</span><b>{money(qty)}</b></div></div>
       <label className="input-label" htmlFor="note">Trade thesis <span>Optional</span></label><textarea id="note" value={note} maxLength={500} onChange={e => setNote(e.target.value)} placeholder="What are you testing on this trade?" rows={2} />
-      <button className="primary-button" disabled={!connected || stale || pending || entered || halted || !Number.isInteger(qty) || qty < 1 || total == null || total > 100} type="submit">{pending ? 'Rechecking live depth…' : entered ? 'Entry recorded for this market' : halted ? 'Paper entries halted' : tooLate ? 'Entries stop 60s before close' : stale ? 'Waiting for a fresh market' : 'Place paper order'}{!pending && !entered && !halted && <ArrowRight size={16} />}</button>
+      <button className="primary-button" disabled={!connected || stale || pending || entered || halted || !Number.isInteger(qty) || qty < 1 || total == null || total > 100} type="submit">{pending ? 'Rechecking live depth…' : entered ? 'Entry recorded for this market' : halted ? 'Paper entries halted' : tooLate ? 'Entries stop 60s before close' : k && !(k.target > 0) ? 'Waiting for the target price' : stale ? 'Waiting for a fresh market' : 'Place paper order'}{!pending && !entered && !halted && <ArrowRight size={16} />}</button>
       {halted && <div role="status" className="form-message bad">{data.risk.reason}</div>}
       {message && <div role="status" className={`form-message ${message.good ? 'good' : 'bad'}`}>{message.good && <Check size={16} />}{message.text}</div>}
     </form>
-    <div className="ticket-disclaimer"><ShieldCheck size={16} /><span>$10,000 simulated starting cash. $100/order, $500 open exposure. Entries stop 60s before close, when forecasts freeze. Rechecked book, 300ms delay, depth-aware fills. Held to official settlement.</span></div>
+    <div className="ticket-disclaimer"><ShieldCheck size={16} /><span>$10,000 simulated starting cash. $100/order. Today's realized losses plus open positions and the new order cannot exceed $100. Entries stop 60s before close, when forecasts freeze. Rechecked book, 300ms delay, depth-aware fills. Held to official settlement.</span></div>
     <div className="ticket-cash"><span>Available paper cash</span><strong>{money(data.portfolio.cash)}</strong></div>
   </section>;
 }

@@ -131,6 +131,12 @@ export class Store {
       if (fill.total > MAX_ORDER_COST) throw new Error(`Maximum paper cost is $${MAX_ORDER_COST} per order.`);
       if (fill.total > portfolio.cash) throw new Error('Insufficient paper cash.');
       if (fill.total + portfolio.committed > MAX_OPEN_COST) throw new Error(`Maximum open paper exposure is $${MAX_OPEN_COST}.`);
+      // Worst case for today: losses already realized, plus every open position
+      // and this order all losing, must stay within the daily limit.
+      const { dailyLossRemaining } = this.risk(now);
+      if (round(portfolio.committed + fill.total) > dailyLossRemaining) {
+        throw new Error(`Order could exceed the daily loss limit: $${dailyLossRemaining.toFixed(2)} budget left, $${portfolio.committed.toFixed(2)} already open.`);
+      }
       const venue = market.venue || 'kalshi';
       const priorContracts = this.db.prepare("SELECT COALESCE(SUM(quantity), 0) AS total FROM trades WHERE venue = ? AND market_id = ? AND status = 'open'").get(venue, market.id).total;
       if (priorContracts + fill.quantity > this.maxContractsPerWindow) throw new Error(`Maximum ${this.maxContractsPerWindow} contracts per 15-minute window.`);

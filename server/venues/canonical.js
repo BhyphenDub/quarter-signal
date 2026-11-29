@@ -67,6 +67,7 @@ export function assertTradable(market, now = Date.now()) {
   if (!Number.isFinite(market.openTime) || !Number.isFinite(market.closeTime) || now < market.openTime || market.closeTime - now < ENTRY_CUTOFF_MS) {
     throw new Error('Market is outside the paper-entry window (entries stop 60 seconds before close, when forecasts freeze).');
   }
+  if (!Number.isFinite(market.target) || market.target <= 0) throw new Error('Official target price is not available yet.');
   if (!market.bookAt || now - market.bookAt > QUOTE_MAX_AGE || market.bookAt > now + 1000) throw new Error('Order book is stale. Wait for a fresh quote.');
   if (feeRateOf(market.fee) === null) throw new Error('Market fee schedule unavailable.');
 }

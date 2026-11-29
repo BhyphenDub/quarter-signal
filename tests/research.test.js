@@ -223,7 +223,8 @@ test('kill switch persists across restarts and blocks new entries', () => {
 });
 
 test('daily loss limit halts entries after settled losses', () => {
-  const store = new Store(':memory:', { dailyLossLimit: 10 });
+  // Two 10-contract orders at 50c cost $5.205 each.
+  const store = new Store(':memory:', { dailyLossLimit: 10.41 });
   try {
     const now = Date.UTC(2026, 10, 14, 12, 0, 0);
     const order = (id) => {
@@ -238,13 +239,30 @@ test('daily loss limit halts entries after settled losses', () => {
     store.settle('kalshi', 'LOSS-B', 'no', 'finalized', now);
 
     const risk = store.risk(now);
-    assert.ok(risk.realizedToday < -10, `expected losses above the limit, got ${risk.realizedToday}`);
+    assert.equal(risk.realizedToday, -10.41);
     assert.equal(risk.dailyLossRemaining, 0);
     assert.match(risk.reason, /Daily realized loss/);
 
     const market = marketFixture(now, 'LOSS-C');
     const fill = simulateFill({ levels: [[0.5, 100]], quantity: 10, limitPrice: 0.5, fee: market.fee });
     assert.throws(() => store.addTrade({ requestId: 'request-LOSS-C', market, side: 'yes', fill, model: {}, now }), /Daily realized loss limit/);
+  } finally { store.close(); }
+});
+
+test('open positions and the new order count against the daily loss limit', () => {
+  const store = new Store(':memory:');
+  try {
+    const now = Date.UTC(2026, 10, 14, 12, 0, 0);
+    const order = (id) => {
+      const market = marketFixture(now, id);
+      const fill = simulateFill({ levels: [[0.5, 500]], quantity: 190, limitPrice: 0.5, fee: market.fee });
+      return store.addTrade({ requestId: `request-${id}`, market, side: 'yes', fill, model: {}, now });
+    };
+    order('FIRST');
+    assert.throws(() => order('WHILE-OPEN'), /could exceed the daily loss limit/);
+    store.settle('kalshi', 'FIRST', 'no', 'finalized', now);
+    assert.throws(() => order('AFTER-LOSS'), /could exceed the daily loss limit/);
+    assert.equal(store.trades().length, 1);
   } finally { store.close(); }
 });
 

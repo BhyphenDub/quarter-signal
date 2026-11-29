@@ -6,6 +6,12 @@ export default defineConfig(({ mode }) => {
   const port = env.PORT || '3100';
   return {
     plugins: [react()],
-    server: { port: 5173, strictPort: true, proxy: { '/api': `http://127.0.0.1:${port}` } },
+    server: {
+      port: 5173,
+      strictPort: true,
+      // Keep the browser's Host header: the API rejects writes whose Origin does
+      // not match it, and the string shorthand would rewrite Host to the target.
+      proxy: { '/api': { target: `http://127.0.0.1:${port}`, changeOrigin: false } },
+    },
   };
 });
