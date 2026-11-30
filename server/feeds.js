@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createPrivateKey, sign, constants } from 'node:crypto';
 import { getJson } from './net.js';
 import { createVenues } from './venues/index.js';
+import { KALSHI_MARKET_CHANNELS, KALSHI_PRIVATE_CHANNELS, snapshotBids, applyDelta, canonicalFromBids, kalshiQuote, kalshiTrade, kalshiLifecycle } from './venues/kalshi-stream.js';
 import { number, forecast } from './domain.js';
 
 const COINBASE = 'https://api.exchange.coinbase.com';
@@ -48,6 +49,23 @@ function stream(url, options, subscribe, receive, status, timers, reset = () => 
   timers.push(() => { stopped = true; clearTimeout(timer); clearInterval(watchdog); socket?.terminate(); });
 }
 
+/** Fresh Kalshi WS auth headers per connection; null when no private key is set. */
+function kalshiWsOptions() {
+  if (!process.env.KALSHI_API_KEY_ID || !process.env.KALSHI_PRIVATE_KEY_PATH) return null;
+  let key;
+  try { key = createPrivateKey(readFileSync(process.env.KALSHI_PRIVATE_KEY_PATH)); }
+  catch { return null; }
+  const timestamp = String(Date.now());
+  const message = Buffer.from(`${timestamp}GET/trade-api/ws/v2`);
+  const signature = key.asymmetricKeyType === 'ed25519' ? sign(null, message, key)
+    : sign('sha256', message, { key, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: constants.RSA_PSS_SALTLEN_DIGEST });
+  return { headers: {
+    'KALSHI-ACCESS-KEY': process.env.KALSHI_API_KEY_ID,
+    'KALSHI-ACCESS-TIMESTAMP': timestamp,
+    'KALSHI-ACCESS-SIGNATURE': signature.toString('base64'),
+  } };
+}
+
 export class Feeds {
   constructor(store) {
     this.store = store;
@@ -85,9 +103,20 @@ export class Feeds {
     this.settlementErrorAt = null;
     this.primaryOkAt = null;
     this.primaryError = null;
+    // Kalshi v2 market-data stream (public channels; private ones only when
+    // credentials are configured). Books are bid ladders; asks are implied.
+    this.kalshiWsSocket = null;
+    this.kalshiWsTicker = null;
+    this.kalshiBids = { yes: [], no: [] };
+    this.kalshiWsBook = null;
+    this.kalshiWsBookAt = null;
+    this.kalshiWsSeq = 0;
+    this.kalshiWsQuote = null;
+    this.kalshiWsTape = [];
+    this.kalshiWsFills = [];
     this.statuses = {
       coinbase: { state: 'connecting', transport: 'WebSocket · ticker + 50ms L2 batches' },
-      [this.primary.id]: { state: 'connecting', transport: 'REST · 5s polling (may be cached)' },
+      [this.primary.id]: { state: 'connecting', transport: 'WebSocket · ticker + orderbook_delta + trade + lifecycle; REST metadata' },
       cde: { state: this.venues.byId.cde.status, transport: 'Coinbase Derivatives: Predictions · institutional' },
       polymarket: { state: 'connecting', transport: 'REST · 5s polling (may be cached)' },
       benchmark: { state: 'not configured', transport: 'Authenticated BRTI WebSocket · optional' },
@@ -167,6 +196,17 @@ export class Feeds {
       if (!m) { this.market = null; this.status(this.primary.id, 'waiting', 'No current BTC 15-minute market.'); return null; }
     }
     m = await this.primary.refresh(m);
+    // WebSocket deltas are authoritative for the book; REST remains the source
+    // of market metadata and fee schedule. Never mix books across contracts.
+    if (this.kalshiWsBook && this.kalshiWsBookAt && this.kalshiWsTicker === m.id && Date.now() - this.kalshiWsBookAt < 12_000) {
+      m = { ...m, book: this.kalshiWsBook, bookAt: this.kalshiWsBookAt };
+    } else if (this.kalshiWsTicker && this.kalshiWsTicker !== m.id) {
+      this.kalshiWsBook = null;
+      this.kalshiWsBookAt = null;
+      this.kalshiBids = { yes: [], no: [] };
+      this.kalshiWsSeq = 0;
+      this.subscribeKalshiMarket();
+    }
     this.market = m;
     this.primaryOkAt = Date.now();
     this.primaryError = null;
@@ -220,18 +260,14 @@ export class Feeds {
 
   startBenchmark() {
     if (!process.env.KALSHI_API_KEY_ID || !process.env.KALSHI_PRIVATE_KEY_PATH) return;
-    let key;
-    try { key = createPrivateKey(readFileSync(process.env.KALSHI_PRIVATE_KEY_PATH)); }
-    catch { this.status('benchmark', 'error', 'Cannot load the configured private key file.'); return; }
+    if (!kalshiWsOptions()) { this.status('benchmark', 'error', 'Cannot load the configured private key file.'); return; }
     const wsUrl = process.env.KALSHI_WS_URL || (this.primary.baseUrl.includes('demo')
       ? 'wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2'
       : 'wss://external-api-ws.kalshi.com/trade-api/ws/v2');
     stream(wsUrl, () => {
-      const timestamp = String(Date.now());
-      const message = Buffer.from(`${timestamp}GET/trade-api/ws/v2`);
-      const signature = key.asymmetricKeyType === 'ed25519' ? sign(null, message, key)
-        : sign('sha256', message, { key, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: constants.RSA_PSS_SALTLEN_DIGEST });
-      return { headers: { 'KALSHI-ACCESS-KEY': process.env.KALSHI_API_KEY_ID, 'KALSHI-ACCESS-TIMESTAMP': timestamp, 'KALSHI-ACCESS-SIGNATURE': signature.toString('base64') } };
+      const options = kalshiWsOptions();
+      if (!options) throw new Error('Cannot load the configured private key file.');
+      return options;
     }, ws => ws.send(JSON.stringify({ id: 1, cmd: 'subscribe', params: { channels: ['cfbenchmarks_value'], index_ids: ['BRTI'] } })),
     m => {
       if (m.type === 'error') throw new Error(m.msg?.msg || 'Benchmark subscription failed.');
@@ -250,6 +286,93 @@ export class Feeds {
         this.status('benchmark', 'error', `BRTI message rejected: ${e.message}`);
       }
     }, (state, error) => this.status('benchmark', state, error), this.timers, () => { this.reference = null; });
+  }
+
+  /** Subscribe to the current contract; re-subscribe after every rollover. */
+  subscribeKalshiMarket(socket = this.kalshiWsSocket) {
+    const ticker = this.market?.id;
+    if (!socket || socket.readyState !== WebSocket.OPEN || !ticker) return;
+    const channels = [...KALSHI_MARKET_CHANNELS];
+    if (kalshiWsOptions()) channels.push(...KALSHI_PRIVATE_CHANNELS);
+    this.kalshiWsTicker = ticker;
+    socket.send(JSON.stringify({ id: 2, cmd: 'subscribe', params: { channels, market_tickers: [ticker] } }));
+  }
+
+  /** Decode one v2 market-data message. No message may change risk state. */
+  handleKalshiMarket(message) {
+    if (message.type === 'error') throw new Error(message.msg?.msg || message.message || 'Kalshi WebSocket error');
+    const payload = message.msg || message;
+    const ticker = payload.market_ticker || message.market_ticker;
+    if (ticker && this.market && ticker !== this.market.id) return;
+
+    if (message.type === 'orderbook_snapshot') {
+      const sequence = Number(message.sequence ?? payload.sequence ?? 0);
+      if (sequence && sequence <= this.kalshiWsSeq) return;
+      this.kalshiWsSeq = sequence;
+      this.kalshiBids = snapshotBids(payload);
+      this.kalshiWsBook = canonicalFromBids(this.kalshiBids, this.market?.book);
+      this.kalshiWsBookAt = Date.now();
+      return;
+    }
+    if (message.type === 'orderbook_delta') {
+      const side = String(payload.side || '').toLowerCase();
+      if (side !== 'yes' && side !== 'no') return;
+      this.kalshiBids = { ...this.kalshiBids, [side]: applyDelta(this.kalshiBids[side], payload) };
+      this.kalshiWsBook = canonicalFromBids(this.kalshiBids, this.market?.book);
+      this.kalshiWsBookAt = Date.now();
+      this.kalshiWsSeq = Number(message.sequence ?? payload.sequence ?? this.kalshiWsSeq);
+      return;
+    }
+    if (message.type === 'ticker') {
+      const quote = kalshiQuote(payload);
+      if (quote.at && quote.price) this.kalshiWsQuote = { ...quote, lastAt: Date.now() };
+      return;
+    }
+    if (message.type === 'trade') {
+      const trade = kalshiTrade(payload);
+      if (!trade.at || !trade.price || !(trade.size > 0)) return;
+      this.kalshiWsTape.push(trade);
+      this.kalshiWsTape = this.kalshiWsTape.filter(t => t.at > Date.now() - 60_000).slice(-5000);
+      return;
+    }
+    if (message.type === 'fill' && payload.order_id) {
+      this.kalshiWsFills.push({ ...payload, at: Date.now() });
+      this.kalshiWsFills = this.kalshiWsFills.slice(-500);
+      return;
+    }
+    if (message.type === 'market_lifecycle_v2') {
+      const lifecycle = kalshiLifecycle(payload);
+      if (!lifecycle.refresh) return;
+      // Terminal state or a new tradable contract: discover the next market,
+      // then re-subscribe with its ticker. Never settle from the WS event.
+      this.kalshiWsBook = null;
+      this.kalshiWsBookAt = null;
+      this.kalshiBids = { yes: [], no: [] };
+      this.kalshiWsSeq = 0;
+      void this.refreshMarket().catch(e => this.status(this.primary.id, 'error', e.message))
+        .finally(() => this.subscribeKalshiMarket());
+    }
+  }
+
+  startKalshiMarket() {
+    const wsUrl = process.env.KALSHI_WS_URL || (this.primary.baseUrl.includes('demo')
+      ? 'wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2'
+      : 'wss://external-api-ws.kalshi.com/trade-api/ws/v2');
+    stream(wsUrl, () => kalshiWsOptions() || {},
+      socket => { this.kalshiWsSocket = socket; this.subscribeKalshiMarket(socket); },
+      message => this.handleKalshiMarket(message),
+      (state, error) => this.status(this.primary.id, state, error), this.timers,
+      () => {
+        this.kalshiWsSocket = null;
+        this.kalshiWsTicker = null;
+        this.kalshiBids = { yes: [], no: [] };
+        this.kalshiWsBook = null;
+        this.kalshiWsBookAt = null;
+        this.kalshiWsSeq = 0;
+        this.kalshiWsQuote = null;
+        this.kalshiWsTape = [];
+        this.kalshiWsFills = [];
+      });
   }
 
   model(now = Date.now()) {
@@ -287,6 +410,7 @@ export class Feeds {
   }
   start() {
     this.startCoinbase();
+    this.startKalshiMarket();
     this.startBenchmark();
     repeating(async () => {
       try { await this.refreshMarket(); }
