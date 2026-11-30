@@ -117,6 +117,21 @@ export class Store {
     this._portfolio = { startingCash: STARTING_CASH, cash, committed: round(open.reduce((s, t) => s + t.cost, 0)), realizedPnl: round(closed.reduce((s, t) => s + t.pnl, 0)), settled: closed.length, open: open.length, void: refunded.length, winRate: closed.length ? closed.filter(t => t.pnl > 0).length / closed.length : null, fees: round(rows.reduce((s, t) => s + t.fill.fee, 0)), trades: rows };
     return this._portfolio;
   }
+  /**
+ * Add a new trade to the portfolio with risk validation
+ * 
+ * @param {Object} params - Trade parameters
+ * @param {string} params.requestId - Unique identifier for the request
+ * @param {Object} params.market - Market information
+ * @param {string} params.side - Trade side ('yes' or 'no')
+ * @param {Object} params.fill - Fill details
+ * @param {Object} params.model - Forecast model used
+ * @param {string} params.note - Optional trade note
+ * @param {number} params.now - Current timestamp
+ * @param {Array} params.blockers - Feed blockers that might prevent the trade
+ * @returns {Object} The created trade record
+ * @throws {Error} If risk limits are exceeded or trade is invalid
+ */
   addTrade({ requestId, market, side, fill, model, note = '', now = Date.now(), blockers = [] }) {
     this.db.exec('BEGIN IMMEDIATE');
     try {

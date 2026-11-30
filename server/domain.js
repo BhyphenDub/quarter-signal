@@ -14,6 +14,15 @@ export { assertTradable, number, QUOTE_MAX_AGE, round };
 /**
  * Simulate a taker fill by walking a canonical ask ladder.
  * `fee` is a canonical fee model ({ model: 'quadratic' | 'flat', rate }).
+ * 
+ * @param {Object} params - Fill simulation parameters
+ * @param {Array} params.levels - Order book levels ([price, size])
+ * @param {number} params.quantity - Quantity to fill
+ * @param {number} params.limitPrice - Maximum price limit
+ * @param {Object} params.fee - Fee structure ({ model: 'quadratic' | 'flat', rate })
+ * @param {number} params.slippageBps - Slippage percentage (basis points)
+ * @returns {Object} Fill details including fills, quantities, and costs
+ * @throws {Error} If not enough visible depth within price limit
  */
 export function simulateFill({ levels, quantity, limitPrice, fee, slippageBps = 50 }) {
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > 1000) throw new Error('Choose 1–1,000 whole contracts.');
@@ -43,6 +52,20 @@ function cdf(x) {
   return x >= 0 ? p : 1 - p;
 }
 
+/**
+ * Generate probability forecast for a prediction market based on historical data
+ * 
+ * @param {Object} params - Forecast parameters
+ * @param {Array} params.candles - Historical price candles (1-minute intervals)
+ * @param {number} params.price - Current reference price
+ * @param {number} params.priceAt - Timestamp when price was obtained
+ * @param {number} params.target - Target price for settlement
+ * @param {number} params.closeTime - Market close timestamp
+ * @param {number} params.now - Current timestamp (defaults to Date.now())
+ * @param {string} params.source - Source of the forecast
+ * @returns {Object} Forecast result with probability and metadata
+ * @throws {Error} If forecast cannot be calculated due to invalid data
+ */
 export function forecast({ candles, price, priceAt, target, closeTime, now = Date.now(), source = 'Coinbase proxy' }) {
   const seconds = (closeTime - now) / 1000;
   const unavailable = (reason) => ({ probability: null, reason, source, version: MODEL_VERSION });
@@ -72,6 +95,12 @@ export function forecast({ candles, price, priceAt, target, closeTime, now = Dat
   return { probability, source, version: MODEL_VERSION, sigma, volatility15m: sigma * Math.sqrt(15), samples: returns.length, reason: 'Experimental baseline · not calibrated · benchmark basis risk remains' };
 }
 
+/**
+ * Summarize prediction market outcomes for calibration analysis
+ * 
+ * @param {Array} rows - Prediction records to summarize
+ * @returns {Object} Summary statistics including counts, Brier scores, and calibration bins
+ */
 export function summarizePredictions(rows) {
   const scored = rows.filter(r => r.outcome === 0 || r.outcome === 1);
   const voided = rows.filter(r => r.voided);

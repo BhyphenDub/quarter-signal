@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../server/store.js';
 import { Feeds } from '../server/feeds.js';
-import { forecast, simulateFill, summarizePredictions } from '../server/domain.js';
+import { assertTradable, forecast, simulateFill, summarizePredictions } from '../server/domain.js';
 import { feeFor } from '../shared/fees.js';
 
 test('calibration bins report counts and observed outcomes', () => {
@@ -361,4 +361,42 @@ test('store upgrades an older database without losing rows', () => {
       assert.equal(store.stuck(1_800_000_900_000 + 7 * 3600_000).length, 1);
     } finally { store.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+// Guard rails shared by paper and live order paths.
+test('assertTradable accepts a fresh active market inside the entry window', () => {
+  const now = Date.now();
+  const market = {
+    status: 'active', openTime: now - 1000, closeTime: now + 5 * 60_000,
+    bookAt: now, fee: { model: 'quadratic', rate: 0.07 },
+  };
+  assert.doesNotThrow(() => assertTradable(market, now));
+  assert.throws(() => assertTradable({ ...market, status: 'closed' }, now), /No active market/);
+  assert.throws(() => assertTradable({ ...market, closeTime: now + 30_000 }, now), /paper-entry window/);
+});
+
+test('simulateFill walks the ask ladder and reports notional, fee and slippage', () => {
+  const result = simulateFill({
+    levels: [[0.48, 1], [0.49, 3]],
+    quantity: 3,
+    limitPrice: 0.5,
+    fee: { model: 'quadratic', rate: 0.07 },
+  });
+  assert.equal(result.quantity, 3);
+  assert.deepEqual(result.fills.map(f => f.price), [0.48, 0.49]);
+  assert.ok(result.notional > 0 && result.fee > 0 && result.total > result.notional);
+});
+
+test('simulateFill rejects non-integer quantities and insufficient depth', () => {
+  const levels = [[0.48, 1]];
+  assert.throws(() => simulateFill({ levels, quantity: 2.5, limitPrice: 0.5, fee: { model: 'flat', rate: 0.01 } }), /whole contracts/);
+  assert.throws(() => simulateFill({ levels, quantity: 2, limitPrice: 0.5, fee: { model: 'flat', rate: 0.01 } }), /Not enough visible depth/);
+});
+
+test('forecast returns an unavailable result instead of guessing from empty candles', () => {
+  const now = Date.now();
+  const result = forecast({ candles: [], price: 50_000, priceAt: now, target: 55_000, closeTime: now + 5 * 60_000, now });
+  assert.equal(result.probability, null);
+  assert.match(result.reason, /stale/);
 });
