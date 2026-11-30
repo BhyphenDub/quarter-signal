@@ -75,7 +75,10 @@ close-time-to-window off-by-one in settlement lookups, a fail-open protocol chec
 `version`, an unassigned `this.fee` that made `feeFor()` throw, paper entries with a null forecast,
 stale markets retained after a venue error, and a 30s banner threshold looser than the 12s entry gate.
 The claim that the Polymarket fee model was wrong was rejected: the official formula is
-`C × feeRate × p × (1-p)`, which the shared quadratic model already implements. `npm test` is 45/45.
+`C × feeRate × p × (1-p)`, which the shared quadratic model already implements. `npm test` is 46/46.
+
+A later check found the desk recorded predictions but never wrote `store.observe()` rows; `recordObservations()`
+now writes one row per tick covering all three assets, with a regression test.
 
 Remaining audit items are live-execution only (no cancel-all/kill wiring, no per-contract pre-expiry
 cancel band, no sequence-gap detection) and are documented as unimplemented in `HANDOFF.md`.

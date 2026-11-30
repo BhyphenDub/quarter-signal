@@ -3,7 +3,7 @@
 ## 2026-11-29 update — additive multi-market extension
 
 A BTC/ETH/SOL + Polymarket extension was added in **new files only**; all existing core modules are unchanged.
-`npm test` is now **45/45** and `npm run build` succeeds. Run it with `npm run dev:multi` or
+`npm test` is now **46/46** and `npm run build` succeeds. Run it with `npm run dev:multi` or
 `npm run build && npm run start:multi`. See `MULTI.md` for the file map, verified live API probes, and the
 deliberate limits (paper-only, Polymarket SOL v2 refused, no invented strikes, finalized-only settlement).
 `opencode.json` was migrated to V2 with $0 model pins and full multi-venue audit prompts.

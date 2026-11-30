@@ -50,6 +50,7 @@ export class MultiMarketDesk {
     this.markets = new Map();      // venueId -> canonical market
     this.prices = new Map();       // asset symbol -> { price, at, bid, ask }
     this.candles = new Map();      // asset symbol -> closed 1-minute candles
+    this.candleFetchedAt = new Map(); // asset symbol -> last candle fetch time
     this.statuses = {};
     this.settlementError = null;
     this.settlementErrorAt = null;
@@ -101,6 +102,7 @@ export class MultiMarketDesk {
         .map(([t, low, high, open, close, volume]) => ({ time: t * 1000, low, high, open, close, volume, fetchedAt: stamp }))
         .filter((c) => [c.time, c.low, c.high, c.open, c.close, c.volume].every(Number.isFinite) && c.time + 61_000 <= stamp)
         .sort((a, b) => a.time - b.time));
+      this.candleFetchedAt.set(asset.symbol, stamp);
       this.status(`candles-${asset.symbol}`, 'connected', null);
     } catch (e) { this.status(`candles-${asset.symbol}`, 'error', e.message); }
   }
@@ -224,15 +226,40 @@ export class MultiMarketDesk {
       else this.settlementErrorAt = null;
     }, 20_000, this.timers);
 
-    repeating(() => {
-      for (const [venueId, market] of this.markets) {
-        this.store.recordPrediction(market, this.modelFor(venueId), {
-          price: this.prices.get(this.venueAssets.get(venueId)?.symbol)?.price,
-          candles: this.candles.get(this.venueAssets.get(venueId)?.symbol)?.slice(-121),
-          book: market.book, bookAt: market.bookAt, rtt: market.rtt,
-        });
-      }
-    }, 5_000, this.timers);
+    repeating(() => this.recordPredictions(), 5_000, this.timers);
+    repeating(() => this.recordObservations(), 5_000, this.timers);
+  }
+
+  recordPredictions(now = Date.now()) {
+    for (const [venueId, market] of this.markets) {
+      this.store.recordPrediction(market, this.modelFor(venueId), {
+        price: this.prices.get(this.venueAssets.get(venueId)?.symbol)?.price,
+        candles: this.candles.get(this.venueAssets.get(venueId)?.symbol)?.slice(-121),
+        book: market.book, bookAt: market.bookAt, rtt: market.rtt,
+      }, now);
+    }
+  }
+
+  /** One row per tick with all assets; store.observe keys rows by timestamp. */
+  recordObservations(now = Date.now()) {
+    const byAsset = {};
+    for (const asset of this.assets) {
+      const key = asset.symbol.toLowerCase();
+      const ref = this.prices.get(asset.symbol);
+      const kalshi = this.markets.get(`kalshi-${key}`);
+      const poly = this.markets.get(`polymarket-${key}`);
+      const model = this.modelFor(`kalshi-${key}`);
+      byAsset[asset.symbol] = {
+        price: ref?.price, priceAt: ref?.at,
+        target: kalshi?.target, marketId: kalshi?.id, venue: kalshi?.venue,
+        probability: model.probability, modelSource: model.source,
+        kalshiAsk: kalshi?.book.yes[0]?.[0], kalshiBookAt: kalshi?.bookAt, kalshiRtt: kalshi?.rtt,
+        polyAsk: poly?.book.yes[0]?.[0], polyBookAt: poly?.bookAt, polyRtt: poly?.rtt,
+        candleFetchedAt: this.candleFetchedAt.get(asset.symbol) || null,
+        candles: this.candles.get(asset.symbol)?.slice(-3) || [],
+      };
+    }
+    this.store.observe({ assets: byAsset }, now);
   }
 
   closeTimeFor(pending) {

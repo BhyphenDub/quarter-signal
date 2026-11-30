@@ -125,3 +125,16 @@ test('multi desk exposes all venue adapters and fails open only when healthy', (
   assert.equal(snap.markets.length, 6);
   assert.equal(snap.model.probability, null);
 });
+
+test('multi desk writes one observation row covering every asset', () => {
+  const seen = [];
+  const desk = new MultiMarketDesk({
+    observe: (data, now) => seen.push({ data, now }),
+    recordPrediction: () => {},
+    portfolio: () => ({}), metrics: () => ({}), risk: () => ({}),
+  });
+  desk.recordObservations(1234);
+  assert.equal(seen.length, 1); // one row per tick, no timestamp collisions
+  assert.equal(seen[0].now, 1234);
+  assert.deepEqual(Object.keys(seen[0].data.assets), ['BTC', 'ETH', 'SOL']);
+});
